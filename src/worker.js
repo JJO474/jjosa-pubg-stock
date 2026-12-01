@@ -58,7 +58,8 @@ async function unitedSchema(db){
   db.prepare("CREATE TABLE IF NOT EXISTS united_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, nickname TEXT NOT NULL UNIQUE COLLATE NOCASE, balance INTEGER NOT NULL DEFAULT 1000000 CHECK(balance>=0), created TEXT NOT NULL)"),
   db.prepare("CREATE TABLE IF NOT EXISTS united_holdings (account_id INTEGER NOT NULL, stock_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0), cost_basis INTEGER NOT NULL DEFAULT 0 CHECK(cost_basis>=0), PRIMARY KEY(account_id,stock_id))"),
   db.prepare("CREATE TABLE IF NOT EXISTS united_trades (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, stock_id TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')), quantity INTEGER NOT NULL, price INTEGER NOT NULL, total INTEGER NOT NULL, created TEXT NOT NULL)"),
-  db.prepare("CREATE TABLE IF NOT EXISTS united_price_ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_id TEXT NOT NULL, match_id TEXT NOT NULL, created TEXT NOT NULL, previous_price INTEGER NOT NULL, price INTEGER NOT NULL, change_pct REAL NOT NULL, kills INTEGER, damage INTEGER, rank INTEGER, UNIQUE(stock_id,match_id))")
+  db.prepare("CREATE TABLE IF NOT EXISTS united_price_ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_id TEXT NOT NULL, match_id TEXT NOT NULL, created TEXT NOT NULL, previous_price INTEGER NOT NULL, price INTEGER NOT NULL, change_pct REAL NOT NULL, kills INTEGER, damage INTEGER, rank INTEGER, UNIQUE(stock_id,match_id))"),
+  db.prepare("CREATE TABLE IF NOT EXISTS united_rosters (tournament_id TEXT NOT NULL, team_id TEXT NOT NULL, player_id TEXT NOT NULL, player_name TEXT NOT NULL, matches_together INTEGER NOT NULL DEFAULT 0, last_match TEXT, team_tag TEXT, status TEXT NOT NULL DEFAULT 'candidate', PRIMARY KEY(tournament_id,team_id,player_id))")
  ]);
  for(const t of UNITED_TEAMS)await db.prepare("INSERT OR IGNORE INTO united_stocks(id,kind,name,tag,stage,price,updated) VALUES(?,?,?,?,?,10000,?)").bind('team:'+t.tag,'team',t.name,t.tag,t.stage,stamp()).run();
  await db.prepare("INSERT OR IGNORE INTO united_accounts(nickname,balance,created) VALUES('__UNITED_OWNER__',1000000,?)").bind(stamp()).run();
@@ -92,7 +93,9 @@ async function unitedApplyTournament(env,tid,limit=20){
    const ps=(r.participantIds||[]).map(id=>pm.get(id)).filter(Boolean);
    if(!ps.length)continue;
    const sig=ps.map(p=>p.playerId).filter(Boolean).sort().join('|');if(sig)rosterSignatures.set(sig,(rosterSignatures.get(sig)||0)+1);
-   for(const p of ps){
+   const teamKey=String(r.teamId??r.id);
+   for(const p of ps){if(p.playerId)await db.prepare("INSERT INTO united_rosters(tournament_id,team_id,player_id,player_name,matches_together,last_match) VALUES(?,?,?,?,1,?) ON CONFLICT(tournament_id,team_id,player_id) DO UPDATE SET player_name=excluded.player_name,matches_together=matches_together+1,last_match=excluded.last_match").bind(tid,teamKey,p.playerId,p.name,mid).run();
+
     if(!p.playerId)continue;const sid='player:'+p.playerId,existing=await db.prepare('SELECT price FROM united_stocks WHERE id=?').bind(sid).first();
     if(!existing){await db.prepare("INSERT INTO united_stocks(id,kind,name,price,player_id,updated) VALUES(?,'player',?,10000,?,?)").bind(sid,p.name,p.playerId,stamp()).run();playersListed++}
     const stock=await db.prepare('SELECT price FROM united_stocks WHERE id=?').bind(sid).first(),seen=await db.prepare('SELECT 1 x FROM united_price_ticks WHERE stock_id=? AND match_id=?').bind(sid,mid).first();
@@ -692,6 +695,8 @@ export default {
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
+  if(path==='/api/united/rosters'&&request.method==='GET'){await unitedSchema(env.DB);const tid=String(url.searchParams.get('tournament')||'');const rows=await env.DB.prepare("SELECT tournament_id,team_id,team_tag,status,player_id,player_name,matches_together,last_match FROM united_rosters WHERE (?='' OR tournament_id=?) ORDER BY team_id,matches_together DESC,player_name").bind(tid,tid).all();return J({rosters:rows.results})}
+  if(path==='/api/united/team-roster'&&request.method==='GET'){await unitedSchema(env.DB);const tag=String(url.searchParams.get('tag')||'');const rows=await env.DB.prepare("SELECT r.player_id,r.player_name,r.matches_together,r.last_match,s.price FROM united_rosters r LEFT JOIN united_stocks s ON s.player_id=r.player_id WHERE r.team_tag=? AND r.status='confirmed' ORDER BY r.matches_together DESC,r.player_name").bind(tag).all();return J({team_tag:tag,players:rows.results})}
   if(path==='/api/united/stock-history'&&request.method==='GET'){await unitedSchema(env.DB);const id=String(url.searchParams.get('id')||'');const s=await env.DB.prepare('SELECT * FROM united_stocks WHERE id=?').bind(id).first();if(!s)return J({error:'종목 없음'},404);const ticks=await env.DB.prepare('SELECT * FROM united_price_ticks WHERE stock_id=? ORDER BY created,id').bind(id).all();return J({stock:s,ticks:ticks.results})}
   if(path==='/api/united/account'&&request.method==='GET')return J(await unitedAccountState(env.DB));
   if(path==='/api/united/stocks'&&request.method==='GET'){await unitedSchema(env.DB);const rows=await env.DB.prepare("SELECT * FROM united_stocks ORDER BY kind,price DESC,name").all();return J({stocks:rows.results,generated_at:stamp()})}
@@ -907,6 +912,15 @@ export default {
    return J({...stats,news:ticks.results.map(t=>tickNews(t,{name:t.name})),generated_at:stamp()});
   }
   if(path==='/api/health'&&request.method==='GET')return J({ok:true,bindings:{db:!!env.DB,assets:!!env.ASSETS,admin_token:!!env.ADMIN_TOKEN,admin_password:!!env.ADMIN_PASSWORD,pubg_api_key:!!env.PUBG_API_KEY},deployment:'auth-diagnostics-v1'});
+  if(path==='/api/united/confirm-roster'&&request.method==='POST'){
+   const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);
+   if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
+   const body=await request.json().catch(()=>({})),tid=String(body.tournament_id||''),teamId=String(body.team_id||''),tag=String(body.team_tag||'');
+   if(!UNITED_TEAMS.some(x=>x.tag===tag))return J({error:'32개 UNITED 팀 태그 중 하나를 선택해 주세요'},400);
+   const rows=await env.DB.prepare('SELECT player_id FROM united_rosters WHERE tournament_id=? AND team_id=?').bind(tid,teamId).all();if(!rows.results.length)return J({error:'해당 roster 후보가 없습니다'},404);
+   await env.DB.batch([env.DB.prepare("UPDATE united_rosters SET status='candidate',team_tag=NULL WHERE tournament_id=? AND team_tag=?").bind(tid,tag),env.DB.prepare("UPDATE united_rosters SET status='confirmed',team_tag=? WHERE tournament_id=? AND team_id=?").bind(tag,tid,teamId),...rows.results.map(x=>env.DB.prepare("UPDATE united_stocks SET team_tag=?,updated=? WHERE player_id=?").bind(tag,stamp(),x.player_id))]);
+   return J({ok:true,team_tag:tag,team_id:teamId,players:rows.results.length});
+  }
   if(path==='/api/united/apply-tournament'&&request.method==='POST'){
    const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);
    if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
