@@ -34,6 +34,12 @@ async function unitedPubg(env,path,needsAuth=true){
   }
   return body;
 }
+const UNITED_TEAMS=[
+ ['VP','Virtus.pro','final'],['17','17Gaming','final'],['DNS','DN SOOPers','final'],['FLC','Falcons','final'],['MiTH','Made in Thailand','final'],['NAVI','Natus Vincere','final'],['AL',"Anyone's Legend",'final'],['S2G','S2G Esports','final'],
+ ['EA','eArena','survival'],['T1','T1','survival'],['TL','Team Liquid','survival'],['4AM','Four Angry Men','survival'],['09','09','survival'],['AE','Alter Ego Esports','survival'],['BRU','Buriram United Esports','survival'],['RS','RELUCTANT SQUAD','survival'],
+ ['TWIS','Twisted Minds','qualifying'],['GodL','Godlike','qualifying'],['C9','Circle Nine','qualifying'],['WOLF','Copenhagen Wolves','qualifying'],['PeRo','Petrichor Road','qualifying'],['EDG','Edward Gaming','qualifying'],['JDG','JD Gaming','qualifying'],['ACE','Acend','qualifying'],['VIT','Team Vitality','qualifying'],['DN','Divine','qualifying'],['GK','Geekay Esports','qualifying'],['FN','FN Pocheon','qualifying'],['SE','Shadow Esports','qualifying'],['SP','Sharper Esports','qualifying'],['FS','FULL SENSE','qualifying'],['APG','Alpha Gaming','qualifying']
+].map((x,i)=>({tag:x[0],name:x[1],stage:x[2],symbol:'T-'+x[0].toUpperCase(),price:10000,listed:true,seed:i+1}));
+function unitedTeamPayload(){return UNITED_TEAMS.map(x=>({...x,stage_label:x.stage==='final'?'그랜드 파이널 직행':x.stage==='survival'?'서바이벌 Day 1 직행':'퀄리파잉'}))}
 const UNITED_OFFICIAL_NEWS=[
  {id:'pgc-teams-2026',kind:'official',title:'PGC 2026 참가 32팀 확정',summary:'PGC 2026에 출전할 32개 팀이 확정됐다. PGS 포인트, 지역 PGC 포인트, 개최국 와일드카드를 통해 참가팀이 구성됐다.',published_at:'2026-11-05T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11375',tags:['PGC 2026','32팀']},
  {id:'pgc-details-2026',kind:'official',title:'PGC 2026 대회 방식·상금 공개',summary:'12월 1일부터 13일까지 32팀이 경쟁한다. 기본 상금은 150만 달러이며 그랜드 파이널 우승 상금은 50만 달러다.',published_at:'2026-11-12T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11316',tags:['PGC 2026','상금','대회방식']},
@@ -623,6 +629,30 @@ export default {
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
+  if(path==='/api/united/market'&&request.method==='GET'){
+   return J({market:'PUBG UNITED 2026',initial_price:10000,teams:unitedTeamPayload(),team_count:UNITED_TEAMS.length,player_listing_mode:'Tournament API verified Player ID',tournament_link:'auto-discovery',generated_at:stamp()});
+  }
+  if(path==='/api/united/live-discovery'&&request.method==='GET'){
+   const list=await unitedPubg(env,'tournaments',true);
+   const ts=unitedTournamentSummary(list).filter(x=>String(x.createdAt||'')>='2026-11-28');
+   const found=[];
+   for(const t of ts.slice(0,40)){
+    try{
+     const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(t.id),true);
+     const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
+     if(!ids.length)continue;
+     const inspect=ids.slice(-3);const players=new Map();let latest=null,maxTeams=0;
+     for(const mid of inspect){
+      let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(_){md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),true)}
+      const s=unitedMatchSummary(md);if(s.createdAt&&(!latest||s.createdAt>latest))latest=s.createdAt;maxTeams=Math.max(maxTeams,s.rosters.length);
+      for(const p of s.participants)if(p.playerId)players.set(p.playerId,{player_id:p.playerId,name:p.name,symbol:'P-'+String(p.name||p.playerId).toUpperCase(),price:10000,verified_by_api:true});
+     }
+     if(latest&&latest>='2026-12-01T00:00:00Z')found.push({id:t.id,createdAt:t.createdAt,match_count:ids.length,latest_match:latest,max_teams:maxTeams,players:[...players.values()]});
+    }catch(_){}
+   }
+   found.sort((a,b)=>String(b.latest_match).localeCompare(String(a.latest_match)));
+   return J({candidates:found,best:found.find(x=>x.max_teams>=16)||found[0]||null,note:'PGC 2026 ID는 경기 생성 시점과 16팀 로비 규모로 자동 탐색합니다. 공식 ID 확정 전에는 후보로 표시합니다.',generated_at:stamp()});
+  }
   if(path==='/api/united/news-center'&&request.method==='GET'){
    const official=UNITED_OFFICIAL_NEWS.map(x=>({...x,verified:true,virtual:false}));
    const derived=unitedNewsDerived().map(x=>({...x,verified:x.kind==='market',virtual:x.kind==='rumor'}));
