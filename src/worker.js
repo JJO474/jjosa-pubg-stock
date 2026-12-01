@@ -52,6 +52,34 @@ function unitedTeamMove(roster,participantMap){
  return {pct:Number(clamp(raw,-10,15).toFixed(2)),kills,damage:Number(damage.toFixed(0)),rank};
 }
 function unitedPrice(base,pct){return Math.max(100,Math.round(Number(base||10000)*(1+Number(pct||0)/100)))}
+async function unitedSchema(db){
+ await db.batch([
+  db.prepare("CREATE TABLE IF NOT EXISTS united_stocks (id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('team','player')), name TEXT NOT NULL, tag TEXT, team_tag TEXT, stage TEXT, price INTEGER NOT NULL DEFAULT 10000, player_id TEXT, updated TEXT NOT NULL)"),
+  db.prepare("CREATE TABLE IF NOT EXISTS united_accounts (id INTEGER PRIMARY KEY AUTOINCREMENT, nickname TEXT NOT NULL UNIQUE COLLATE NOCASE, balance INTEGER NOT NULL DEFAULT 1000000 CHECK(balance>=0), created TEXT NOT NULL)"),
+  db.prepare("CREATE TABLE IF NOT EXISTS united_holdings (account_id INTEGER NOT NULL, stock_id TEXT NOT NULL, quantity INTEGER NOT NULL CHECK(quantity>=0), cost_basis INTEGER NOT NULL DEFAULT 0 CHECK(cost_basis>=0), PRIMARY KEY(account_id,stock_id))"),
+  db.prepare("CREATE TABLE IF NOT EXISTS united_trades (id INTEGER PRIMARY KEY AUTOINCREMENT, account_id INTEGER NOT NULL, stock_id TEXT NOT NULL, side TEXT NOT NULL CHECK(side IN ('buy','sell')), quantity INTEGER NOT NULL, price INTEGER NOT NULL, total INTEGER NOT NULL, created TEXT NOT NULL)"),
+  db.prepare("CREATE TABLE IF NOT EXISTS united_price_ticks (id INTEGER PRIMARY KEY AUTOINCREMENT, stock_id TEXT NOT NULL, match_id TEXT NOT NULL, created TEXT NOT NULL, previous_price INTEGER NOT NULL, price INTEGER NOT NULL, change_pct REAL NOT NULL, kills INTEGER, damage INTEGER, rank INTEGER, UNIQUE(stock_id,match_id))")
+ ]);
+ for(const t of UNITED_TEAMS)await db.prepare("INSERT OR IGNORE INTO united_stocks(id,kind,name,tag,stage,price,updated) VALUES(?,?,?,?,?,10000,?)").bind('team:'+t.tag,'team',t.name,t.tag,t.stage,stamp()).run();
+ await db.prepare("INSERT OR IGNORE INTO united_accounts(nickname,balance,created) VALUES('__UNITED_OWNER__',1000000,?)").bind(stamp()).run();
+}
+async function unitedAccountState(db){
+ await unitedSchema(db);const a=await db.prepare("SELECT * FROM united_accounts WHERE nickname='__UNITED_OWNER__'").first();
+ const h=await db.prepare("SELECT h.stock_id,h.quantity,h.cost_basis,s.name,s.kind,s.tag,s.team_tag,s.price FROM united_holdings h JOIN united_stocks s ON s.id=h.stock_id WHERE h.account_id=? AND h.quantity>0 ORDER BY h.cost_basis DESC").bind(a.id).all();
+ const trades=await db.prepare("SELECT t.*,s.name,s.kind,s.tag FROM united_trades t LEFT JOIN united_stocks s ON s.id=t.stock_id WHERE t.account_id=? ORDER BY t.id DESC LIMIT 200").bind(a.id).all();
+ const value=h.results.reduce((n,x)=>n+Number(x.quantity)*Number(x.price),0),cost=h.results.reduce((n,x)=>n+Number(x.cost_basis),0);
+ return {account:a,holdings:h.results,trades:trades.results,summary:{cash:a.balance,stock_value:value,total_value:a.balance+value,cost_basis:cost,pnl:value-cost}};
+}
+async function unitedTrade(db,body){
+ await unitedSchema(db);const a=await db.prepare("SELECT * FROM united_accounts WHERE nickname='__UNITED_OWNER__'").first();
+ const id=String(body.stock_id||''),side=String(body.side||''),qty=Number(body.quantity),s=await db.prepare('SELECT * FROM united_stocks WHERE id=?').bind(id).first();
+ if(!s)throw Error('UNITED 상장 종목이 아닙니다');if(!['buy','sell'].includes(side)||!Number.isSafeInteger(qty)||qty<1||qty>100000)throw Error('수량 또는 거래 유형 오류');
+ const quoted=Number(body.quoted_price);if(quoted!==s.price)throw Error('주가가 변경되었습니다. 최신 가격을 확인해 주세요');
+ const total=qty*s.price,h=await db.prepare('SELECT * FROM united_holdings WHERE account_id=? AND stock_id=?').bind(a.id,id).first(),now=stamp();
+ if(side==='buy'){if(a.balance<total)throw Error('보유 포인트가 부족합니다');await db.batch([db.prepare('UPDATE united_accounts SET balance=balance-? WHERE id=?').bind(total,a.id),db.prepare('INSERT INTO united_holdings(account_id,stock_id,quantity,cost_basis) VALUES(?,?,?,?) ON CONFLICT(account_id,stock_id) DO UPDATE SET quantity=quantity+excluded.quantity,cost_basis=cost_basis+excluded.cost_basis').bind(a.id,id,qty,total),db.prepare('INSERT INTO united_trades(account_id,stock_id,side,quantity,price,total,created) VALUES(?,?,?,?,?,?,?)').bind(a.id,id,side,qty,s.price,total,now)])}
+ else{if(Number(h?.quantity||0)<qty)throw Error('보유 주식이 부족합니다');const removed=Math.round(Number(h.cost_basis)*qty/Number(h.quantity));await db.batch([db.prepare('UPDATE united_holdings SET quantity=quantity-?,cost_basis=MAX(0,cost_basis-?) WHERE account_id=? AND stock_id=?').bind(qty,removed,a.id,id),db.prepare('UPDATE united_accounts SET balance=balance+? WHERE id=?').bind(total,a.id),db.prepare('INSERT INTO united_trades(account_id,stock_id,side,quantity,price,total,created) VALUES(?,?,?,?,?,?,?)').bind(a.id,id,side,qty,s.price,total,now)])}
+ return {ok:true,side,quantity:qty,price:s.price,total};
+}
 const UNITED_OFFICIAL_NEWS=[
  {id:'pgc-teams-2026',kind:'official',title:'PGC 2026 참가 32팀 확정',summary:'PGC 2026에 출전할 32개 팀이 확정됐다. PGS 포인트, 지역 PGC 포인트, 개최국 와일드카드를 통해 참가팀이 구성됐다.',published_at:'2026-11-05T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11375',tags:['PGC 2026','32팀']},
  {id:'pgc-details-2026',kind:'official',title:'PGC 2026 대회 방식·상금 공개',summary:'12월 1일부터 13일까지 32팀이 경쟁한다. 기본 상금은 150만 달러이며 그랜드 파이널 우승 상금은 50만 달러다.',published_at:'2026-11-12T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11316',tags:['PGC 2026','상금','대회방식']},
@@ -641,6 +669,9 @@ export default {
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
+  if(path==='/api/united/account'&&request.method==='GET')return J(await unitedAccountState(env.DB));
+  if(path==='/api/united/stocks'&&request.method==='GET'){await unitedSchema(env.DB);const rows=await env.DB.prepare("SELECT * FROM united_stocks ORDER BY kind,price DESC,name").all();return J({stocks:rows.results,generated_at:stamp()})}
+  if(path==='/api/united/trades'&&request.method==='GET'){await unitedSchema(env.DB);const rows=await env.DB.prepare("SELECT t.*,s.name,s.kind,s.tag FROM united_trades t LEFT JOIN united_stocks s ON s.id=t.stock_id ORDER BY t.id DESC LIMIT 200").all();return J({trades:rows.results})}
   if(path==='/api/united/price-preview'&&request.method==='GET'){
    const tid=String(url.searchParams.get('tournament')||'').trim();
    if(!tid)return J({error:'Tournament ID가 필요합니다'},400);
@@ -852,6 +883,11 @@ export default {
    return J({...stats,news:ticks.results.map(t=>tickNews(t,{name:t.name})),generated_at:stamp()});
   }
   if(path==='/api/health'&&request.method==='GET')return J({ok:true,bindings:{db:!!env.DB,assets:!!env.ASSETS,admin_token:!!env.ADMIN_TOKEN,admin_password:!!env.ADMIN_PASSWORD,pubg_api_key:!!env.PUBG_API_KEY},deployment:'auth-diagnostics-v1'});
+  if(path==='/api/united/trade'&&request.method==='POST'){
+   const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);
+   if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
+   const body=await request.json().catch(()=>({}));return J(await unitedTrade(env.DB,body));
+  }
   if(path.startsWith('/api/')&&request.method==='POST'){
    const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;
    if(!adminCredential)return J({error:'관리자 인증키가 현재 실행 중인 Worker에 연결되지 않았습니다. /api/health 확인'},503);
