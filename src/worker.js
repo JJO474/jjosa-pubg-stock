@@ -723,24 +723,22 @@ export default {
   }
   if(path==='/api/united/live-discovery'&&request.method==='GET'){
    const list=await unitedPubg(env,'tournaments',true);
-   const ts=unitedTournamentSummary(list).filter(x=>String(x.createdAt||'')>='2026-11-28');
+   const ts=unitedTournamentSummary(list).filter(x=>String(x.createdAt||'')>='2026-11-28').sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))).slice(0,8);
    const found=[];
-   for(const t of ts.slice(0,40)){
+   for(const t of ts){
     try{
      const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(t.id),true);
      const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
      if(!ids.length)continue;
-     const inspect=ids.slice(-3);const players=new Map();let latest=null,maxTeams=0;
-     for(const mid of inspect){
-      let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(_){md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),true)}
-      const s=unitedMatchSummary(md);if(s.createdAt&&(!latest||s.createdAt>latest))latest=s.createdAt;maxTeams=Math.max(maxTeams,s.rosters.length);
-      for(const p of s.participants)if(p.playerId)players.set(p.playerId,{player_id:p.playerId,name:p.name,symbol:'P-'+String(p.name||p.playerId).toUpperCase(),price:10000,verified_by_api:true});
-     }
-     if(latest&&latest>='2026-12-01T00:00:00Z')found.push({id:t.id,createdAt:t.createdAt,match_count:ids.length,latest_match:latest,max_teams:maxTeams,players:[...players.values()]});
+     const mid=ids[ids.length-1];
+     let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(_){continue}
+     const s=unitedMatchSummary(md),players=new Map();
+     for(const p of s.participants)if(p.playerId)players.set(p.playerId,{player_id:p.playerId,name:p.name,symbol:'P-'+String(p.name||p.playerId).toUpperCase(),price:10000,verified_by_api:true});
+     if(s.createdAt&&s.createdAt>='2026-12-01T00:00:00Z')found.push({id:t.id,createdAt:t.createdAt,match_count:ids.length,latest_match:s.createdAt,max_teams:s.rosters.length,players:[...players.values()]});
     }catch(_){}
    }
    found.sort((a,b)=>String(b.latest_match).localeCompare(String(a.latest_match)));
-   return J({candidates:found,best:found.find(x=>x.max_teams>=16)||found[0]||null,note:'PGC 2026 ID는 경기 생성 시점과 16팀 로비 규모로 자동 탐색합니다. 공식 ID 확정 전에는 후보로 표시합니다.',generated_at:stamp()});
+   return J({candidates:found,best:found.find(x=>x.max_teams>=16)||found[0]||null,scan:{tournaments_checked:ts.length,matches_per_tournament:1,max_external_requests:17},note:'Worker subrequest 한도를 피하기 위해 최신 Tournament 최대 8개와 각 최신 경기 1개만 1차 탐색합니다. 실제 반영은 선택된 Tournament ID에서 별도 요청으로 처리합니다.',generated_at:stamp()});
   }
   if(path==='/api/united/news-center'&&request.method==='GET'){
    const official=UNITED_OFFICIAL_NEWS.map(x=>({...x,verified:true,virtual:false}));
