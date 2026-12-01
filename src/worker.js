@@ -723,8 +723,8 @@ export default {
   }
   if(path==='/api/united/live-discovery'&&request.method==='GET'){
    const list=await unitedPubg(env,'tournaments',true);
-   const candidates=unitedTournamentSummary(list).filter(x=>String(x.createdAt||'')>='2026-11-28').sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))).slice(0,12);
-   return J({candidates,note:'안전 모드: Tournament 목록만 조회합니다. 경기 확인은 후보를 선택한 뒤 별도 요청합니다.',generated_at:stamp()});
+   const all=unitedTournamentSummary(list),ranked=all.map(x=>{const id=String(x.id||'').toLowerCase();let score=0;if(/pgc/.test(id))score+=100;if(/26|2026/.test(id))score+=60;if(/global|champ/.test(id))score+=30;return {...x,score}}).sort((a,b)=>b.score-a.score||String(b.createdAt||'').localeCompare(String(a.createdAt||'')));
+   return J({candidates:ranked.slice(0,60),total:all.length,pgc_like:ranked.filter(x=>x.score>=100).slice(0,20),note:'Tournament createdAt 날짜 필터를 제거했습니다. ID의 PGC/2026 패턴은 정렬에만 사용하며 모든 Tournament를 후보로 조회할 수 있습니다.',generated_at:stamp()});
   }
   if(path==='/api/united/inspect-tournament'&&request.method==='GET'){
    const tid=String(url.searchParams.get('id')||'').trim();
