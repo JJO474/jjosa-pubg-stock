@@ -40,6 +40,18 @@ const UNITED_TEAMS=[
  ['TWIS','Twisted Minds','qualifying'],['GodL','Godlike','qualifying'],['C9','Circle Nine','qualifying'],['WOLF','Copenhagen Wolves','qualifying'],['PeRo','Petrichor Road','qualifying'],['EDG','Edward Gaming','qualifying'],['JDG','JD Gaming','qualifying'],['ACE','Acend','qualifying'],['VIT','Team Vitality','qualifying'],['DN','Divine','qualifying'],['GK','Geekay Esports','qualifying'],['FN','FN Pocheon','qualifying'],['SE','Shadow Esports','qualifying'],['SP','Sharper Esports','qualifying'],['FS','FULL SENSE','qualifying'],['APG','Alpha Gaming','qualifying']
 ].map((x,i)=>({tag:x[0],name:x[1],stage:x[2],symbol:'T-'+x[0].toUpperCase(),price:10000,listed:true,seed:i+1}));
 function unitedTeamPayload(){return UNITED_TEAMS.map(x=>({...x,stage_label:x.stage==='final'?'그랜드 파이널 직행':x.stage==='survival'?'서바이벌 Day 1 직행':'퀄리파잉'}))}
+function unitedPlayerMove(p){
+ const kills=Number(p.kills||0),damage=Number(p.damage||0),assists=Number(p.assists||0),rank=Number(p.winPlace||16);
+ const raw=kills*1+damage/200+assists*.3+(rank===1?2:rank<=4?1:rank>=13?-2:0)-3;
+ return Number(clamp(raw,-8,12).toFixed(2));
+}
+function unitedTeamMove(roster,participantMap){
+ const ps=(roster.participantIds||[]).map(id=>participantMap.get(id)).filter(Boolean);
+ const kills=ps.reduce((a,p)=>a+Number(p.kills||0),0),damage=ps.reduce((a,p)=>a+Number(p.damage||0),0),rank=Number(roster.rank||16);
+ const raw=(rank===1?8:rank===2?5:rank===3?3:rank<=5?1:rank>=16?-8:rank>=13?-5:rank>=9?-3:0)+kills*.5-3;
+ return {pct:Number(clamp(raw,-10,15).toFixed(2)),kills,damage:Number(damage.toFixed(0)),rank};
+}
+function unitedPrice(base,pct){return Math.max(100,Math.round(Number(base||10000)*(1+Number(pct||0)/100)))}
 const UNITED_OFFICIAL_NEWS=[
  {id:'pgc-teams-2026',kind:'official',title:'PGC 2026 참가 32팀 확정',summary:'PGC 2026에 출전할 32개 팀이 확정됐다. PGS 포인트, 지역 PGC 포인트, 개최국 와일드카드를 통해 참가팀이 구성됐다.',published_at:'2026-11-05T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11375',tags:['PGC 2026','32팀']},
  {id:'pgc-details-2026',kind:'official',title:'PGC 2026 대회 방식·상금 공개',summary:'12월 1일부터 13일까지 32팀이 경쟁한다. 기본 상금은 150만 달러이며 그랜드 파이널 우승 상금은 50만 달러다.',published_at:'2026-11-12T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11316',tags:['PGC 2026','상금','대회방식']},
@@ -629,6 +641,23 @@ export default {
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
+  if(path==='/api/united/price-preview'&&request.method==='GET'){
+   const tid=String(url.searchParams.get('tournament')||'').trim();
+   if(!tid)return J({error:'Tournament ID가 필요합니다'},400);
+   const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(tid),true);
+   const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
+   const selected=ids.slice(-15),playerAgg=new Map(),teamRounds=[];
+   for(const mid of selected){
+    let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(_){md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),true)}
+    const s=unitedMatchSummary(md),pm=new Map(s.participants.map(p=>[p.id,p]));
+    for(const p of s.participants){
+     if(!p.playerId)continue;const pct=unitedPlayerMove(p),x=playerAgg.get(p.playerId)||{player_id:p.playerId,name:p.name,price:10000,matches:0,total_pct:0,kills:0,damage:0,assists:0};
+     x.price=unitedPrice(x.price,pct);x.matches++;x.total_pct+=pct;x.kills+=p.kills;x.damage+=p.damage;x.assists+=p.assists;playerAgg.set(p.playerId,x);
+    }
+    for(const r of s.rosters){const m=unitedTeamMove(r,pm);teamRounds.push({match_id:mid,roster_id:r.id,...m})}
+   }
+   return J({tournament_id:tid,match_count:ids.length,processed_matches:selected.length,players:[...playerAgg.values()].map(x=>({...x,total_pct:Number(x.total_pct.toFixed(2)),damage:Math.round(x.damage)})).sort((a,b)=>b.price-a.price),team_rounds:teamRounds,formula:{player:'kill 1% + damage/200% + assist 0.3% + placement bonus - 3%, per-match cap -8~+12%',team:'placement + team kills 0.5% - 3%, per-match cap -10~+15%'},mode:'preview_only_no_DB_write',generated_at:stamp()});
+  }
   if(path==='/api/united/market'&&request.method==='GET'){
    return J({market:'PUBG UNITED 2026',initial_price:10000,teams:unitedTeamPayload(),team_count:UNITED_TEAMS.length,player_listing_mode:'Tournament API verified Player ID',tournament_link:'auto-discovery',generated_at:stamp()});
   }
