@@ -723,22 +723,20 @@ export default {
   }
   if(path==='/api/united/live-discovery'&&request.method==='GET'){
    const list=await unitedPubg(env,'tournaments',true);
-   const ts=unitedTournamentSummary(list).filter(x=>String(x.createdAt||'')>='2026-11-28').sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))).slice(0,8);
-   const found=[];
-   for(const t of ts){
-    try{
-     const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(t.id),true);
-     const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
-     if(!ids.length)continue;
-     const mid=ids[ids.length-1];
-     let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(_){continue}
-     const s=unitedMatchSummary(md),players=new Map();
-     for(const p of s.participants)if(p.playerId)players.set(p.playerId,{player_id:p.playerId,name:p.name,symbol:'P-'+String(p.name||p.playerId).toUpperCase(),price:10000,verified_by_api:true});
-     if(s.createdAt&&s.createdAt>='2026-12-01T00:00:00Z')found.push({id:t.id,createdAt:t.createdAt,match_count:ids.length,latest_match:s.createdAt,max_teams:s.rosters.length,players:[...players.values()]});
-    }catch(_){}
-   }
-   found.sort((a,b)=>String(b.latest_match).localeCompare(String(a.latest_match)));
-   return J({candidates:found,best:found.find(x=>x.max_teams>=16)||found[0]||null,scan:{tournaments_checked:ts.length,matches_per_tournament:1,max_external_requests:17},note:'Worker subrequest 한도를 피하기 위해 최신 Tournament 최대 8개와 각 최신 경기 1개만 1차 탐색합니다. 실제 반영은 선택된 Tournament ID에서 별도 요청으로 처리합니다.',generated_at:stamp()});
+   const candidates=unitedTournamentSummary(list).filter(x=>String(x.createdAt||'')>='2026-11-28').sort((a,b)=>String(b.createdAt||'').localeCompare(String(a.createdAt||''))).slice(0,12);
+   return J({candidates,note:'안전 모드: Tournament 목록만 조회합니다. 경기 확인은 후보를 선택한 뒤 별도 요청합니다.',generated_at:stamp()});
+  }
+  if(path==='/api/united/inspect-tournament'&&request.method==='GET'){
+   const tid=String(url.searchParams.get('id')||'').trim();
+   if(!tid||tid.length>180||!/^[a-zA-Z0-9._:-]+$/.test(tid))return J({error:'올바른 Tournament ID가 필요합니다'},400);
+   const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(tid),true);
+   const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
+   if(!ids.length)return J({id:tid,match_count:0,latest_match:null,max_teams:0,players:[]});
+   const mid=ids[ids.length-1];
+   let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(e){return J({id:tid,match_count:ids.length,error:'최신 경기 조회 실패: '+String(e.message||e).slice(0,160)},502)}
+   const s=unitedMatchSummary(md),players=new Map();
+   for(const p of s.participants)if(p.playerId)players.set(p.playerId,{player_id:p.playerId,name:p.name,symbol:'P-'+String(p.name||p.playerId).toUpperCase(),price:10000,verified_by_api:true});
+   return J({id:tid,match_count:ids.length,latest_match:s.createdAt,max_teams:s.rosters.length,players:[...players.values()],match_id:mid,external_requests:2,generated_at:stamp()});
   }
   if(path==='/api/united/news-center'&&request.method==='GET'){
    const official=UNITED_OFFICIAL_NEWS.map(x=>({...x,verified:true,virtual:false}));
