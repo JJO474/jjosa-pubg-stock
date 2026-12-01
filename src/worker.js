@@ -106,6 +106,58 @@ async function unitedApplyTournament(env,tid,limit=20){
  }
  return {ok:true,tournament_id:tid,matches_scanned:applied,players_listed:playersListed,price_ticks_added:ticks,roster_signatures:[...rosterSignatures.entries()].sort((a,b)=>b[1]-a[1]).slice(0,40).map(([players,count])=>({players:players.split('|'),matches_together:count})),note:'선수 종목과 경기별 가격 틱을 확정 저장했습니다. 팀 소속은 roster 반복 조합을 근거로 별도 확정합니다.'};
 }
+async function unitedCollectorSchema(db){
+ await unitedSchema(db);
+ await db.batch([
+  db.prepare("CREATE TABLE IF NOT EXISTS united_tournament_candidates (tournament_id TEXT PRIMARY KEY, created_at TEXT, score INTEGER NOT NULL DEFAULT 0, match_count INTEGER, last_checked TEXT, status TEXT NOT NULL DEFAULT 'candidate', last_error TEXT)"),
+  db.prepare("CREATE TABLE IF NOT EXISTS united_match_queue (match_id TEXT PRIMARY KEY, tournament_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT, queued_at TEXT NOT NULL, processed_at TEXT)")
+ ]);
+}
+async function unitedDiscoverToDb(env){
+ const db=env.DB;await unitedCollectorSchema(db);
+ const list=await unitedPubg(env,'tournaments',true),all=unitedTournamentSummary(list);
+ for(const x of all){
+  const id=String(x.id||'').toLowerCase();let score=0;if(/pgc/.test(id))score+=100;if(/26|2026/.test(id))score+=60;if(/global|champ/.test(id))score+=30;
+  await db.prepare("INSERT INTO united_tournament_candidates(tournament_id,created_at,score,last_checked) VALUES(?,?,?,?) ON CONFLICT(tournament_id) DO UPDATE SET created_at=excluded.created_at,score=excluded.score,last_checked=excluded.last_checked").bind(x.id,x.createdAt,score,stamp()).run();
+ }
+ await db.prepare("INSERT INTO meta(k,v) VALUES('united_discovery_finished',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(stamp()).run();
+ return {discovered:all.length};
+}
+async function unitedCollectStep(env){
+ const db=env.DB;await unitedCollectorSchema(db);
+ const selected=await db.prepare("SELECT v FROM meta WHERE k='united_tournament_id'").first();
+ if(!selected?.v)return {skipped:'Tournament 미선택'};
+ const tid=selected.v;
+ const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(tid),true);
+ const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
+ for(const mid of ids)await db.prepare("INSERT OR IGNORE INTO united_match_queue(match_id,tournament_id,queued_at) VALUES(?,?,?)").bind(mid,tid,stamp()).run();
+ const q=await db.prepare("SELECT match_id FROM united_match_queue WHERE tournament_id=? AND status='pending' ORDER BY queued_at,match_id LIMIT 1").bind(tid).first();
+ if(!q){await db.prepare("INSERT INTO meta(k,v) VALUES('united_sync_finished',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(stamp()).run();return {tournament_id:tid,queued:ids.length,processed:0}}
+ try{
+  let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(q.match_id),false)}catch(_){md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(q.match_id),true)}
+  const s=unitedMatchSummary(md),pm=new Map(s.participants.map(p=>[p.id,p]));
+  for(const r of s.rosters){
+   const ps=(r.participantIds||[]).map(id=>pm.get(id)).filter(Boolean),teamKey=String(r.teamId??r.id);
+   for(const p of ps){
+    if(!p.playerId)continue;const sid='player:'+p.playerId;
+    await db.prepare("INSERT INTO united_stocks(id,kind,name,price,player_id,updated) VALUES(?,'player',?,10000,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,updated=excluded.updated").bind(sid,p.name,p.playerId,stamp()).run();
+    await db.prepare("INSERT INTO united_rosters(tournament_id,team_id,player_id,player_name,matches_together,last_match) VALUES(?,?,?,?,1,?) ON CONFLICT(tournament_id,team_id,player_id) DO UPDATE SET player_name=excluded.player_name,matches_together=matches_together+1,last_match=excluded.last_match").bind(tid,teamKey,p.playerId,p.name,q.match_id).run();
+    const seen=await db.prepare('SELECT 1 x FROM united_price_ticks WHERE stock_id=? AND match_id=?').bind(sid,q.match_id).first();
+    if(!seen){const stock=await db.prepare('SELECT price FROM united_stocks WHERE id=?').bind(sid).first(),pct=unitedPlayerMove(p),price=unitedPrice(stock.price,pct);await db.batch([db.prepare('UPDATE united_stocks SET price=?,updated=? WHERE id=?').bind(price,stamp(),sid),db.prepare('INSERT INTO united_price_ticks(stock_id,match_id,created,previous_price,price,change_pct,kills,damage,rank) VALUES(?,?,?,?,?,?,?,?,?)').bind(sid,q.match_id,s.createdAt||stamp(),stock.price,price,pct,p.kills,Math.round(p.damage),p.winPlace)])}
+   }
+   const mapped=await db.prepare("SELECT team_tag FROM united_rosters WHERE tournament_id=? AND team_id=? AND status='confirmed' AND team_tag IS NOT NULL LIMIT 1").bind(tid,teamKey).first();
+   if(mapped?.team_tag){const sid='team:'+mapped.team_tag,seen=await db.prepare('SELECT 1 x FROM united_price_ticks WHERE stock_id=? AND match_id=?').bind(sid,q.match_id).first();if(!seen){const stock=await db.prepare('SELECT price FROM united_stocks WHERE id=?').bind(sid).first(),m=unitedTeamMove(r,pm),price=unitedPrice(stock.price,m.pct);await db.batch([db.prepare('UPDATE united_stocks SET price=?,updated=? WHERE id=?').bind(price,stamp(),sid),db.prepare('INSERT INTO united_price_ticks(stock_id,match_id,created,previous_price,price,change_pct,kills,damage,rank) VALUES(?,?,?,?,?,?,?,?,?)').bind(sid,q.match_id,s.createdAt||stamp(),stock.price,price,m.pct,m.kills,m.damage,m.rank)])}}
+  }
+  await db.prepare("UPDATE united_match_queue SET status='done',attempts=attempts+1,processed_at=?,last_error=NULL WHERE match_id=?").bind(stamp(),q.match_id).run();
+  await db.prepare("INSERT INTO meta(k,v) VALUES('united_sync_finished',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(stamp()).run();
+  return {tournament_id:tid,queued:ids.length,processed:1,match_id:q.match_id};
+ }catch(e){await db.prepare("UPDATE united_match_queue SET status='error',attempts=attempts+1,last_error=? WHERE match_id=?").bind(String(e.message||e).slice(0,300),q.match_id).run();throw e}
+}
+async function unitedCollectorStatus(db){
+ await unitedCollectorSchema(db);
+ const [selected,last,disc,q,cands]=await Promise.all([db.prepare("SELECT v FROM meta WHERE k='united_tournament_id'").first(),db.prepare("SELECT v FROM meta WHERE k='united_sync_finished'").first(),db.prepare("SELECT v FROM meta WHERE k='united_discovery_finished'").first(),db.prepare("SELECT status,COUNT(*) n FROM united_match_queue GROUP BY status").all(),db.prepare("SELECT tournament_id,created_at,score,match_count,status,last_checked,last_error FROM united_tournament_candidates ORDER BY score DESC,created_at DESC LIMIT 80").all()]);
+ return {tournament_id:selected?.v||null,last_sync:last?.v||null,last_discovery:disc?.v||null,queue:Object.fromEntries(q.results.map(x=>[x.status,x.n])),candidates:cands.results};
+}
 const UNITED_OFFICIAL_NEWS=[
  {id:'pgc-teams-2026',kind:'official',title:'PGC 2026 참가 32팀 확정',summary:'PGC 2026에 출전할 32개 팀이 확정됐다. PGS 포인트, 지역 PGC 포인트, 개최국 와일드카드를 통해 참가팀이 구성됐다.',published_at:'2026-11-05T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11375',tags:['PGC 2026','32팀']},
  {id:'pgc-details-2026',kind:'official',title:'PGC 2026 대회 방식·상금 공개',summary:'12월 1일부터 13일까지 32팀이 경쟁한다. 기본 상금은 150만 달러이며 그랜드 파이널 우승 상금은 50만 달러다.',published_at:'2026-11-12T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11316',tags:['PGC 2026','상금','대회방식']},
@@ -691,10 +743,11 @@ async function soopCandidates(db){
 }
 
 export default {
- async scheduled(event,env,ctx){ctx.waitUntil(scanNoticeBoards(env).catch(()=>{}));ctx.waitUntil(sync(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));},
+ async scheduled(event,env,ctx){ctx.waitUntil(scanNoticeBoards(env).catch(()=>{}));ctx.waitUntil(sync(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));ctx.waitUntil(unitedCollectStep(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('united_sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));},
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
+  if(path==='/api/united/collector-status'&&request.method==='GET')return J(await unitedCollectorStatus(env.DB));
   if(path==='/api/united/rosters'&&request.method==='GET'){await unitedSchema(env.DB);const tid=String(url.searchParams.get('tournament')||'');const rows=await env.DB.prepare("SELECT tournament_id,team_id,team_tag,status,player_id,player_name,matches_together,last_match FROM united_rosters WHERE (?='' OR tournament_id=?) ORDER BY team_id,matches_together DESC,player_name").bind(tid,tid).all();return J({rosters:rows.results})}
   if(path==='/api/united/team-roster'&&request.method==='GET'){await unitedSchema(env.DB);const tag=String(url.searchParams.get('tag')||'');const rows=await env.DB.prepare("SELECT r.player_id,r.player_name,r.matches_together,r.last_match,s.price FROM united_rosters r LEFT JOIN united_stocks s ON s.player_id=r.player_id WHERE r.team_tag=? AND r.status='confirmed' ORDER BY r.matches_together DESC,r.player_name").bind(tag).all();return J({team_tag:tag,players:rows.results})}
   if(path==='/api/united/stock-history'&&request.method==='GET'){await unitedSchema(env.DB);const id=String(url.searchParams.get('id')||'');const s=await env.DB.prepare('SELECT * FROM united_stocks WHERE id=?').bind(id).first();if(!s)return J({error:'종목 없음'},404);const ticks=await env.DB.prepare('SELECT * FROM united_price_ticks WHERE stock_id=? ORDER BY created,id').bind(id).all();return J({stock:s,ticks:ticks.results})}
@@ -908,6 +961,14 @@ export default {
    return J({...stats,news:ticks.results.map(t=>tickNews(t,{name:t.name})),generated_at:stamp()});
   }
   if(path==='/api/health'&&request.method==='GET')return J({ok:true,bindings:{db:!!env.DB,assets:!!env.ASSETS,admin_token:!!env.ADMIN_TOKEN,admin_password:!!env.ADMIN_PASSWORD,pubg_api_key:!!env.PUBG_API_KEY},deployment:'auth-diagnostics-v1'});
+  if(path==='/api/united/discover-cache'&&request.method==='POST'){
+   const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);return J(await unitedDiscoverToDb(env));
+  }
+  if(path==='/api/united/select-tournament'&&request.method==='POST'){
+   const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
+   const body=await request.json().catch(()=>({})),tid=String(body.tournament_id||'').trim();if(!tid||tid.length>180)return J({error:'Tournament ID 필요'},400);
+   await unitedCollectorSchema(env.DB);await env.DB.prepare("INSERT INTO meta(k,v) VALUES('united_tournament_id',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(tid).run();return J({ok:true,tournament_id:tid});
+  }
   if(path==='/api/united/confirm-roster'&&request.method==='POST'){
    const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);
    if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
