@@ -80,6 +80,29 @@ async function unitedTrade(db,body){
  else{if(Number(h?.quantity||0)<qty)throw Error('보유 주식이 부족합니다');const removed=Math.round(Number(h.cost_basis)*qty/Number(h.quantity));await db.batch([db.prepare('UPDATE united_holdings SET quantity=quantity-?,cost_basis=MAX(0,cost_basis-?) WHERE account_id=? AND stock_id=?').bind(qty,removed,a.id,id),db.prepare('UPDATE united_accounts SET balance=balance+? WHERE id=?').bind(total,a.id),db.prepare('INSERT INTO united_trades(account_id,stock_id,side,quantity,price,total,created) VALUES(?,?,?,?,?,?,?)').bind(a.id,id,side,qty,s.price,total,now)])}
  return {ok:true,side,quantity:qty,price:s.price,total};
 }
+async function unitedApplyTournament(env,tid,limit=20){
+ const db=env.DB;await unitedSchema(db);
+ const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(tid),true);
+ const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean).slice(-Math.max(1,Math.min(50,limit)));
+ let applied=0,playersListed=0,ticks=0;const rosterSignatures=new Map();
+ for(const mid of ids){
+  let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(_){md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),true)}
+  const s=unitedMatchSummary(md),pm=new Map(s.participants.map(p=>[p.id,p]));
+  for(const r of s.rosters){
+   const ps=(r.participantIds||[]).map(id=>pm.get(id)).filter(Boolean);
+   if(!ps.length)continue;
+   const sig=ps.map(p=>p.playerId).filter(Boolean).sort().join('|');if(sig)rosterSignatures.set(sig,(rosterSignatures.get(sig)||0)+1);
+   for(const p of ps){
+    if(!p.playerId)continue;const sid='player:'+p.playerId,existing=await db.prepare('SELECT price FROM united_stocks WHERE id=?').bind(sid).first();
+    if(!existing){await db.prepare("INSERT INTO united_stocks(id,kind,name,price,player_id,updated) VALUES(?,'player',?,10000,?,?)").bind(sid,p.name,p.playerId,stamp()).run();playersListed++}
+    const stock=await db.prepare('SELECT price FROM united_stocks WHERE id=?').bind(sid).first(),seen=await db.prepare('SELECT 1 x FROM united_price_ticks WHERE stock_id=? AND match_id=?').bind(sid,mid).first();
+    if(!seen){const pct=unitedPlayerMove(p),price=unitedPrice(stock.price,pct);await db.batch([db.prepare('UPDATE united_stocks SET price=?,name=?,updated=? WHERE id=?').bind(price,p.name,stamp(),sid),db.prepare('INSERT INTO united_price_ticks(stock_id,match_id,created,previous_price,price,change_pct,kills,damage,rank) VALUES(?,?,?,?,?,?,?,?,?)').bind(sid,mid,s.createdAt||stamp(),stock.price,price,pct,p.kills,Math.round(p.damage),p.winPlace)]);ticks++}
+   }
+  }
+  applied++;
+ }
+ return {ok:true,tournament_id:tid,matches_scanned:applied,players_listed:playersListed,price_ticks_added:ticks,roster_signatures:[...rosterSignatures.entries()].sort((a,b)=>b[1]-a[1]).slice(0,40).map(([players,count])=>({players:players.split('|'),matches_together:count})),note:'선수 종목과 경기별 가격 틱을 확정 저장했습니다. 팀 소속은 roster 반복 조합을 근거로 별도 확정합니다.'};
+}
 const UNITED_OFFICIAL_NEWS=[
  {id:'pgc-teams-2026',kind:'official',title:'PGC 2026 참가 32팀 확정',summary:'PGC 2026에 출전할 32개 팀이 확정됐다. PGS 포인트, 지역 PGC 포인트, 개최국 와일드카드를 통해 참가팀이 구성됐다.',published_at:'2026-11-05T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11375',tags:['PGC 2026','32팀']},
  {id:'pgc-details-2026',kind:'official',title:'PGC 2026 대회 방식·상금 공개',summary:'12월 1일부터 13일까지 32팀이 경쟁한다. 기본 상금은 150만 달러이며 그랜드 파이널 우승 상금은 50만 달러다.',published_at:'2026-11-12T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11316',tags:['PGC 2026','상금','대회방식']},
@@ -669,6 +692,7 @@ export default {
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
+  if(path==='/api/united/stock-history'&&request.method==='GET'){await unitedSchema(env.DB);const id=String(url.searchParams.get('id')||'');const s=await env.DB.prepare('SELECT * FROM united_stocks WHERE id=?').bind(id).first();if(!s)return J({error:'종목 없음'},404);const ticks=await env.DB.prepare('SELECT * FROM united_price_ticks WHERE stock_id=? ORDER BY created,id').bind(id).all();return J({stock:s,ticks:ticks.results})}
   if(path==='/api/united/account'&&request.method==='GET')return J(await unitedAccountState(env.DB));
   if(path==='/api/united/stocks'&&request.method==='GET'){await unitedSchema(env.DB);const rows=await env.DB.prepare("SELECT * FROM united_stocks ORDER BY kind,price DESC,name").all();return J({stocks:rows.results,generated_at:stamp()})}
   if(path==='/api/united/trades'&&request.method==='GET'){await unitedSchema(env.DB);const rows=await env.DB.prepare("SELECT t.*,s.name,s.kind,s.tag FROM united_trades t LEFT JOIN united_stocks s ON s.id=t.stock_id ORDER BY t.id DESC LIMIT 200").all();return J({trades:rows.results})}
@@ -883,6 +907,13 @@ export default {
    return J({...stats,news:ticks.results.map(t=>tickNews(t,{name:t.name})),generated_at:stamp()});
   }
   if(path==='/api/health'&&request.method==='GET')return J({ok:true,bindings:{db:!!env.DB,assets:!!env.ASSETS,admin_token:!!env.ADMIN_TOKEN,admin_password:!!env.ADMIN_PASSWORD,pubg_api_key:!!env.PUBG_API_KEY},deployment:'auth-diagnostics-v1'});
+  if(path==='/api/united/apply-tournament'&&request.method==='POST'){
+   const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);
+   if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
+   const body=await request.json().catch(()=>({})),tid=String(body.tournament_id||'').trim();
+   if(!tid||tid.length>180||!/^[a-zA-Z0-9._:-]+$/.test(tid))return J({error:'올바른 Tournament ID가 필요합니다'},400);
+   return J(await unitedApplyTournament(env,tid,Number(body.limit||20)));
+  }
   if(path==='/api/united/trade'&&request.method==='POST'){
    const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);
    if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
