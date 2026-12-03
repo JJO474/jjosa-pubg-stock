@@ -123,6 +123,41 @@ async function unitedDiscoverToDb(env){
  await db.prepare("INSERT INTO meta(k,v) VALUES('united_discovery_finished',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(stamp()).run();
  return {discovered:all.length};
 }
+async function unitedAutoSelectTournament(env){
+ const db=env.DB;await unitedCollectorSchema(db);
+ const current=await db.prepare("SELECT v FROM meta WHERE k='united_tournament_id'").first();
+ if(current?.v)return {tournament_id:current.v,auto_selected:false};
+ const rows=await db.prepare("SELECT tournament_id,score FROM united_tournament_candidates ORDER BY score DESC,created_at DESC LIMIT 12").all();
+ for(const row of rows.results||[]){
+  try{
+   const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(row.tournament_id),true);
+   const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
+   if(!ids.length)continue;
+   const mid=ids[ids.length-1];
+   let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(mid),false)}catch(_){continue}
+   const s=unitedMatchSummary(md);
+   const date=Date.parse(s.createdAt||0),recent=Number.isFinite(date)&&date>=Date.parse('2026-12-01T00:00:00Z');
+   if(recent&&s.rosters.length===16&&s.participants.length>=60){
+    await db.prepare("INSERT INTO meta(k,v) VALUES('united_tournament_id',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(row.tournament_id).run();
+    await db.prepare("UPDATE united_tournament_candidates SET status='selected',match_count=?,last_checked=? WHERE tournament_id=?").bind(ids.length,stamp(),row.tournament_id).run();
+    return {tournament_id:row.tournament_id,auto_selected:true,teams:s.rosters.length,players:s.participants.length};
+   }
+  }catch(e){await db.prepare("UPDATE united_tournament_candidates SET last_error=?,last_checked=? WHERE tournament_id=?").bind(String(e.message||e).slice(0,220),stamp(),row.tournament_id).run()}
+ }
+ return {tournament_id:null,auto_selected:false};
+}
+async function unitedHourlySync(env){
+ const discovered=await unitedDiscoverToDb(env);
+ const selected=await unitedAutoSelectTournament(env);
+ if(!selected.tournament_id)return {ok:false,discovered:discovered.discovered,selected:null,message:'PGC 2026 16팀 경기 Tournament 자동 식별 대기'};
+ const collected=[];
+ for(let i=0;i<6;i++){
+  const r=await unitedCollectStep(env);collected.push(r);
+  if(!r.processed)break;
+ }
+ await env.DB.prepare("INSERT INTO meta(k,v) VALUES('united_hourly_finished',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(stamp()).run();
+ return {ok:true,discovered:discovered.discovered,selected:selected.tournament_id,auto_selected:selected.auto_selected,processed:collected.filter(x=>x.processed).length,steps:collected};
+}
 async function unitedCollectStep(env){
  const db=env.DB;await unitedCollectorSchema(db);
  const selected=await db.prepare("SELECT v FROM meta WHERE k='united_tournament_id'").first();
@@ -743,7 +778,7 @@ async function soopCandidates(db){
 }
 
 export default {
- async scheduled(event,env,ctx){const minute=new Date(event.scheduledTime||Date.now()).getUTCMinutes();if(minute%5===0){ctx.waitUntil(sync(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));}else{ctx.waitUntil(unitedCollectStep(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('united_sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));}if(minute%10===0)ctx.waitUntil(scanNoticeBoards(env).catch(()=>{}));},
+ async scheduled(event,env,ctx){ctx.waitUntil(unitedHourlySync(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('united_sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));ctx.waitUntil(sync(env).catch(()=>{}));ctx.waitUntil(scanNoticeBoards(env).catch(()=>{}));},
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
@@ -961,6 +996,10 @@ export default {
    return J({...stats,news:ticks.results.map(t=>tickNews(t,{name:t.name})),generated_at:stamp()});
   }
   if(path==='/api/health'&&request.method==='GET')return J({ok:true,bindings:{db:!!env.DB,assets:!!env.ASSETS,admin_token:!!env.ADMIN_TOKEN,admin_password:!!env.ADMIN_PASSWORD,pubg_api_key:!!env.PUBG_API_KEY},deployment:'auth-diagnostics-v1'});
+  if(path==='/api/united/collect-now'&&request.method==='POST'){
+   const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);
+   try{return J(await unitedHourlySync(env))}catch(e){return J({error:String(e.message||e)},500)}
+  }
   if(path==='/api/united/discover-cache'&&request.method==='POST'){
    const adminCredential=env.ADMIN_TOKEN||env.ADMIN_PASSWORD;if(!adminCredential)return J({error:'관리자 인증키가 없습니다'},503);if(request.headers.get('X-Admin-Token')!==adminCredential)return J({error:'관리자 인증이 필요합니다'},403);return J(await unitedDiscoverToDb(env));
   }
