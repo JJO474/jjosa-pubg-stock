@@ -131,7 +131,7 @@ async function unitedCollectStep(env){
  const td=await unitedPubg(env,'tournaments/'+encodeURIComponent(tid),true);
  const ids=(td?.data?.relationships?.matches?.data||[]).map(x=>x.id).filter(Boolean);
  for(const mid of ids)await db.prepare("INSERT OR IGNORE INTO united_match_queue(match_id,tournament_id,queued_at) VALUES(?,?,?)").bind(mid,tid,stamp()).run();
- const q=await db.prepare("SELECT match_id FROM united_match_queue WHERE tournament_id=? AND status='pending' ORDER BY queued_at,match_id LIMIT 1").bind(tid).first();
+ const q=await db.prepare("SELECT match_id FROM united_match_queue WHERE tournament_id=? AND (status='pending' OR (status='error' AND attempts<5)) ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,queued_at,match_id LIMIT 1").bind(tid).first();
  if(!q){await db.prepare("INSERT INTO meta(k,v) VALUES('united_sync_finished',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(stamp()).run();return {tournament_id:tid,queued:ids.length,processed:0}}
  try{
   let md;try{md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(q.match_id),false)}catch(_){md=await unitedPubg(env,'shards/tournament/matches/'+encodeURIComponent(q.match_id),true)}
@@ -155,8 +155,8 @@ async function unitedCollectStep(env){
 }
 async function unitedCollectorStatus(db){
  await unitedCollectorSchema(db);
- const [selected,last,disc,q,cands]=await Promise.all([db.prepare("SELECT v FROM meta WHERE k='united_tournament_id'").first(),db.prepare("SELECT v FROM meta WHERE k='united_sync_finished'").first(),db.prepare("SELECT v FROM meta WHERE k='united_discovery_finished'").first(),db.prepare("SELECT status,COUNT(*) n FROM united_match_queue GROUP BY status").all(),db.prepare("SELECT tournament_id,created_at,score,match_count,status,last_checked,last_error FROM united_tournament_candidates ORDER BY score DESC,created_at DESC LIMIT 80").all()]);
- return {tournament_id:selected?.v||null,last_sync:last?.v||null,last_discovery:disc?.v||null,queue:Object.fromEntries(q.results.map(x=>[x.status,x.n])),candidates:cands.results};
+ const [selected,last,disc,syncErr,q,cands,recentErrors]=await Promise.all([db.prepare("SELECT v FROM meta WHERE k='united_tournament_id'").first(),db.prepare("SELECT v FROM meta WHERE k='united_sync_finished'").first(),db.prepare("SELECT v FROM meta WHERE k='united_discovery_finished'").first(),db.prepare("SELECT v FROM meta WHERE k='united_sync_error'").first(),db.prepare("SELECT status,COUNT(*) n FROM united_match_queue GROUP BY status").all(),db.prepare("SELECT tournament_id,created_at,score,match_count,status,last_checked,last_error FROM united_tournament_candidates ORDER BY score DESC,created_at DESC LIMIT 80").all(),db.prepare("SELECT match_id,attempts,last_error FROM united_match_queue WHERE status='error' ORDER BY attempts DESC LIMIT 5").all()]);
+ return {tournament_id:selected?.v||null,last_sync:last?.v||null,last_discovery:disc?.v||null,last_error:syncErr?.v||null,queue:Object.fromEntries(q.results.map(x=>[x.status,x.n])),recent_errors:recentErrors.results,candidates:cands.results};
 }
 const UNITED_OFFICIAL_NEWS=[
  {id:'pgc-teams-2026',kind:'official',title:'PGC 2026 참가 32팀 확정',summary:'PGC 2026에 출전할 32개 팀이 확정됐다. PGS 포인트, 지역 PGC 포인트, 개최국 와일드카드를 통해 참가팀이 구성됐다.',published_at:'2026-11-05T00:00:00Z',source:'PUBG ESPORTS',url:'https://pubgesports.com/en/news/11375',tags:['PGC 2026','32팀']},
@@ -743,7 +743,7 @@ async function soopCandidates(db){
 }
 
 export default {
- async scheduled(event,env,ctx){ctx.waitUntil(scanNoticeBoards(env).catch(()=>{}));ctx.waitUntil(sync(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));ctx.waitUntil(unitedCollectStep(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('united_sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));},
+ async scheduled(event,env,ctx){const minute=new Date(event.scheduledTime||Date.now()).getUTCMinutes();if(minute%5===0){ctx.waitUntil(sync(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));}else{ctx.waitUntil(unitedCollectStep(env).catch(async e=>{try{await env.DB.prepare("INSERT INTO meta(k,v) VALUES('united_sync_error',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(String(e.message||e)).run()}catch(_){}}));}if(minute%10===0)ctx.waitUntil(scanNoticeBoards(env).catch(()=>{}));},
  async fetch(request,env){
  const url=new URL(request.url),path=url.pathname;
  try{
